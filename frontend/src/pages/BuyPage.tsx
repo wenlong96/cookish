@@ -18,18 +18,23 @@ type View = "list" | "meals";
 
 const displayFont = { fontVariationSettings: '"SOFT" 0, "WONK" 1' };
 
+function isAllStocked(error: unknown) {
+  return error instanceof ApiError && error.code === "NO_RESULT" && error.details.all_stocked === true;
+}
+
 export function BuyPage() {
   const navigate = useNavigate();
   const session = useBasket();
-  const basket = session.data;
+  const allStocked = isAllStocked(session.error);
+  // A refetch can leave the previous list in the cache even when it is no longer needed.
+  const basket = allStocked ? undefined : session.data;
   const adjust = useAdjustBasket(basket?.session_id);
   const { inCart, toggle } = useCart();
   const [view, setView] = useState<View>("list");
   const [adjusting, setAdjusting] = useState(false);
 
-  // Every meal Shop could plan can already be cooked from the kitchen: nothing to buy.
-  const allStocked = session.error instanceof ApiError && session.error.details.all_stocked === true;
-  const failure = allStocked ? adjust.error : (session.error ?? adjust.error);
+  const failure = [session.error, adjust.error].find((error) => error && !isAllStocked(error));
+  const noPurchases = allStocked || basket?.items.length === 0;
   const ticked = basket ? basket.items.filter((item) => inCart.includes(item.id)).length : 0;
 
   return (
@@ -58,19 +63,16 @@ export function BuyPage() {
           {failure.message}
         </p>
       )}
-      {allStocked && (
-        <div className="flex flex-col gap-[12px] rounded-lg border border-border bg-surface p-[16px]">
-          <p className="text-[15px] font-bold">Nothing to buy right now</p>
-          <p className="text-[14px] text-ink-muted">
-            Your kitchen already has what your usual meals need. Cook can suggest one to make tonight.
-          </p>
+      {noPurchases && (
+        <>
           <Button className="w-full" onClick={() => navigate("/cook")}>
             See what to cook
           </Button>
-        </div>
+          {basket && <Meals basket={basket} />}
+        </>
       )}
 
-      {basket && (
+      {basket && !noPurchases && (
         <>
           <div className="rounded-lg bg-dark px-[18px] py-[14px]">
             <p className="font-display text-[26px] leading-[1.15] font-semibold text-surface" style={displayFont}>
@@ -125,15 +127,15 @@ export function BuyPage() {
               {adjust.isPending ? "Updating list…" : "I’m done shopping"}
             </Button>
           </div>
-
-          {adjusting && (
-            <AdjustBasketSheet
-              basket={basket}
-              onApply={(body) => adjust.mutate(body)}
-              onClose={() => setAdjusting(false)}
-            />
-          )}
         </>
+      )}
+
+      {basket && adjusting && (
+        <AdjustBasketSheet
+          basket={basket}
+          onApply={(body) => adjust.mutate(body)}
+          onClose={() => setAdjusting(false)}
+        />
       )}
     </div>
   );

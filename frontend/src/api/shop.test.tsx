@@ -36,19 +36,99 @@ function setup(current = basket(), cart = ["old-tomato"]) {
   return { client, post, hook, confirm };
 }
 
+function renderBuy(client: QueryClient) {
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/buy"]}>
+        <Routes>
+          <Route path="/buy" element={<BuyPage />} />
+          <Route path="/buy/confirm" element={<ConfirmPurchasePage />} />
+          <Route path="/cook" element={<h1>Cook</h1>} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+function pendingAdjustment() {
+  let finish!: (value: unknown) => void;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const post = vi.spyOn(api, "POST").mockImplementation(() => pending as never);
+  return { post, finish };
+}
+
+const stockedResponse = {
+  error: {
+    error: { code: "NO_RESULT", message: "Your kitchen already has what your usual meals need", details: { all_stocked: true } },
+  },
+};
+
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+it.each(["new", "refreshed"])("offers Cook without a stock explanation for a %s basket", async (state) => {
+  const client = new QueryClient();
+  if (state === "refreshed") {
+    client.setQueryData(BASKET_KEY, basket());
+    await client.invalidateQueries({ queryKey: BASKET_KEY });
+  }
+  vi.spyOn(api, "POST").mockResolvedValue(stockedResponse as never);
+  renderBuy(client);
+
+  const cook = await screen.findByRole("button", { name: "See what to cook" });
+  expect(screen.queryAllByText(/nothing to buy|your kitchen already has/i)).toHaveLength(0);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  fireEvent.click(cook);
+  expect(screen.getByRole("heading", { name: "Cook" })).toBeInTheDocument();
+});
+
+it("keeps an empty recipe basket adjustable without showing zero counts or checkout", () => {
+  const client = new QueryClient();
+  const current = basket("recipe", []);
+  current.planned_meals = [{
+    id: "requested-dish", title: "Tomato salad", cuisine: "other", difficulty: 1,
+    servings: 2, starred: false, taste_tags: [], total_minutes: 10,
+  }];
+  client.setQueryData(BASKET_KEY, current);
+  renderBuy(client);
+
+  expect(screen.getByRole("button", { name: "See what to cook" })).toBeInTheDocument();
+  expect(screen.getByText("Tomato salad")).toBeInTheDocument();
+  expect(screen.queryAllByText(/nothing to buy|your kitchen already has|0 items|0 of 0/i)).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: "I’m done shopping" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Adjust basket" }));
+  expect(screen.getByRole("button", { name: "Update list" })).toBeInTheDocument();
+});
+
+it("keeps the current list without explaining an all-stocked adjustment", async () => {
+  const client = new QueryClient();
+  client.setQueryData(BASKET_KEY, basket());
+  const { finish } = pendingAdjustment();
+  renderBuy(client);
+
+  fireEvent.click(screen.getByRole("button", { name: "More vegetables" }));
+  await screen.findByRole("button", { name: "Updating list…" });
+  finish(stockedResponse);
+  await screen.findByRole("button", { name: "I’m done shopping" });
+  expect(screen.getByRole("checkbox", { name: /tomato/ })).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryAllByText(/nothing to buy|your kitchen already has/i)).toHaveLength(0);
+});
+
+it("still reports other NO_RESULT errors in Buy", async () => {
+  vi.spyOn(api, "POST").mockResolvedValue({
+    error: { error: { code: "NO_RESULT", message: "No eligible recipes" } },
+  } as never);
+  renderBuy(new QueryClient());
+  expect(await screen.findByRole("alert")).toHaveTextContent("No eligible recipes");
+});
 
 it("waits for an adjustment before allowing another change or purchase confirmation", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(BASKET_KEY, basket());
   client.setQueryData(CART_KEY, ["old-tomato"]);
-  let finish!: (value: unknown) => void;
-  const pending = new Promise((resolve) => { finish = resolve; });
-  const post = vi.spyOn(api, "POST").mockImplementation(() => pending as never);
-  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/buy"]}><Routes>
-    <Route path="/buy" element={<BuyPage />} />
-    <Route path="/buy/confirm" element={<ConfirmPurchasePage />} />
-  </Routes></MemoryRouter></QueryClientProvider>);
+  const { post, finish } = pendingAdjustment();
+  renderBuy(client);
   fireEvent.click(screen.getByRole("button", { name: "More vegetables" }));
   const updating = await screen.findByRole("button", { name: "Updating list…" });
   expect(updating).toBeDisabled();
@@ -56,7 +136,7 @@ it("waits for an adjustment before allowing another change or purchase confirmat
   expect(screen.getByRole("button", { name: "Longer lasting" })).toBeDisabled();
   fireEvent.click(updating);
   expect(screen.queryByRole("heading", { name: "What’s in your bag?" })).not.toBeInTheDocument();
-  await act(async () => { finish({ data: basket("new") }); await pending; });
+  finish({ data: basket("new") });
   await waitFor(() => expect(screen.getByRole("button", { name: "I’m done shopping" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "I’m done shopping" }));
   expect(await screen.findByRole("checkbox", { name: /tomato/ })).toBeChecked();
