@@ -61,6 +61,21 @@ export function AddIngredientsPage() {
   const failure = imageError ?? imageJobs.error ?? (checkFailed ? parseItems.error : null) ?? addItems.error;
   const imageBusy = preparingImage || imageJobs.active;
 
+  const { mutate: parse } = parseItems;
+  const canPreview = !spoken && !listening && trimmed.length >= 2
+    && !upToDate && !checkFailed && !parseItems.isPending;
+
+  useEffect(() => {
+    if (!canPreview) return;
+    const timer = window.setTimeout(() => {
+      parse(
+        { text: trimmed, source: "typed" },
+        { onSuccess: (result) => setChecked({ text: trimmed, items: result.items }) },
+      );
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [canPreview, parse, trimmed]);
+
   function type(value: string) {
     setText(value);
     setSpoken(false);
