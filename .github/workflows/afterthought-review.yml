@@ -1,0 +1,419 @@
+# Managed by Afterthought. Behavior runner v1
+name: Afterthought review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    paths: ['.github/workflows/afterthought-review.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  behavior:
+    name: Afterthought behavior
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Compare the decisions on both GitHub revisions
+        shell: 'python3 -I -S -B {0}'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          """Compare two pure functions on JSON inputs. Local runs interpret a bounded AST.
+
+          The optional Daytona backend sends only the two selected, validated functions and
+          positional arguments to a disposable private sandbox. No repository checkout.
+          """
+          import ast
+          import io
+          import json
+          import math
+          import operator
+          import re
+          import shlex
+          import tokenize
+
+
+          class RunnerError(ValueError):
+              """Safe to surface in the dashboard. Never include provider errors or source."""
+
+
+          class _Refused(Exception):
+              pass
+
+
+          _ARITHMETIC = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+                         ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
+          _COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Gt: operator.gt, ast.Lt: operator.lt,
+                      ast.GtE: operator.ge, ast.LtE: operator.le, ast.Is: operator.is_, ast.IsNot: operator.is_not,
+                      ast.In: lambda x, y: x in y, ast.NotIn: lambda x, y: x not in y}
+          _BUILTINS = {"abs": abs, "len": len, "min": min, "max": max, "round": round, "sum": sum}
+          _METHODS = {"get": dict.get, "lower": str.lower, "upper": str.upper, "strip": str.strip,
+                      "startswith": str.startswith, "endswith": str.endswith}
+          _NODES = (ast.FunctionDef, ast.arguments, ast.arg, ast.Load, ast.Store, ast.Name, ast.Constant,
+                    ast.Return, ast.Assign, ast.AugAssign, ast.If, ast.IfExp, ast.Pass, ast.BinOp, ast.UnaryOp,
+                    ast.Not, ast.USub, ast.UAdd, ast.BoolOp, ast.And, ast.Or, ast.Compare, ast.Dict,
+                    ast.List, ast.Tuple, ast.Subscript, ast.Call, ast.Attribute, *_ARITHMETIC, *_COMPARE)
+          _ERRORS = {"ZeroDivisionError": "division_by_zero", "TypeError": "type_error",
+                     "IndexError": "index_error", "KeyError": "key_error", "ValueError": "value_error",
+                     "OverflowError": "limit", "MemoryError": "limit", "UnboundLocalError": "unbound_name"}
+          _SURROGATE = re.compile(r"[\ud800-\udfff]")
+          _SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+                               r"|(?:github_pat_|gh[pousr]_|sk-)[A-Za-z0-9_-]{20,}")
+
+
+          def _bounded(value, *, internal=False):
+              """Bound expanded size, including repeated references, before JSON serialization."""
+              todo = [(value, 0)]
+              nodes, chars = 0, 0
+              while todo:
+                  item, depth = todo.pop()
+                  nodes += 1
+                  if nodes > 512 or depth > 10:
+                      raise _Refused("limit")
+                  kind = type(item)
+                  if kind is str:
+                      chars += len(item)
+                      if len(item) > 8192:
+                          raise _Refused("limit")
+                      if _SURROGATE.search(item):
+                          raise _Refused("invalid_json")
+                  elif kind is int:
+                      if item.bit_length() > 128:
+                          raise _Refused("limit")
+                  elif kind is float:
+                      if not math.isfinite(item):
+                          raise _Refused("invalid_json")
+                  elif kind in (dict, list) or internal and kind is tuple:
+                      if len(item) > 256:
+                          raise _Refused("limit")
+                      if kind is dict:
+                          if any(type(k) is not str for k in item):
+                              raise _Refused("invalid_json")
+                          chars += sum(map(len, item))
+                          if chars <= 8192 and any(_SURROGATE.search(k) for k in item):
+                              raise _Refused("invalid_json")
+                          item = item.values()
+                      todo.extend((child, depth + 1) for child in item)
+                  elif item is not None and kind is not bool:
+                      raise _Refused("invalid_json")
+                  if chars > 8192:
+                      raise _Refused("limit")
+              return value
+
+
+          def _prepare(source, function):
+              """Accept a single non-recursive function with no import or global dependencies."""
+              if type(source) is not str or len(source) > 65536:
+                  raise _Refused("limit")
+              try:
+                  for index, _ in enumerate(tokenize.generate_tokens(io.StringIO(source).readline)):
+                      if index >= 4096:
+                          raise _Refused("limit")
+                  tree = ast.parse(source)
+              except (SyntaxError, ValueError, tokenize.TokenError, UnicodeError):
+                  raise _Refused("syntax") from None
+              except RecursionError:
+                  raise _Refused("limit") from None
+              found = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function]
+              if not found:
+                  raise _Refused("missing_function")
+              if len(found) != 1:
+                  raise _Refused("unsupported")
+              fn = found[0]
+              args = fn.args
+              if (fn.decorator_list or getattr(fn, "type_params", ()) or args.vararg or args.kwarg or args.kwonlyargs
+                      or any(not isinstance(value, ast.Constant) for value in args.defaults)):
+                  raise _Refused("unsupported")
+              # Annotations and docstrings play no role in the JSON contract.
+              fn.returns = None
+              params = args.posonlyargs + args.args
+              for arg in params:
+                  arg.annotation = None
+              if ast.get_docstring(fn, clean=False) is not None:
+                  fn.body.pop(0)
+              if not fn.body or len(params) > 12 or len({p.arg for p in params}) != len(params):
+                  raise _Refused("unsupported")
+              nodes = []
+              pending = [(fn, 0)]
+              while pending:
+                  node, depth = pending.pop()
+                  if depth > 40 or len(nodes) >= 512:
+                      raise _Refused("limit")
+                  nodes.append(node)
+                  pending.extend((child, depth+1) for child in ast.iter_child_nodes(node))
+              local = {p.arg for p in params}
+              calls = set()
+              for node in nodes:
+                  if type(node) not in _NODES or isinstance(node, ast.FunctionDef) and node is not fn:
+                      raise _Refused("unsupported")
+                  if isinstance(node, ast.Constant):
+                      _bounded(node.value)
+                  if isinstance(node, ast.Assign):
+                      if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                          raise _Refused("unsupported")
+                      local.add(node.targets[0].id)
+                  if isinstance(node, ast.AugAssign) and not isinstance(node.target, ast.Name):
+                      raise _Refused("unsupported")
+                  if isinstance(node, ast.Dict) and None in node.keys:
+                      raise _Refused("unsupported")
+                  if isinstance(node, ast.Call):
+                      if node.keywords:
+                          raise _Refused("unsupported")
+                      if not ((isinstance(node.func, ast.Attribute) and node.func.attr in _METHODS)
+                              or (isinstance(node.func, ast.Name) and node.func.id in _BUILTINS)):
+                          raise _Refused("unsupported")
+                      calls.add(node.func)
+              if local.intersection(_BUILTINS) or function in _BUILTINS:
+                  raise _Refused("unsupported")
+              for node in nodes:
+                  if isinstance(node, ast.Attribute) and node not in calls:
+                      raise _Refused("unsupported")
+                  if isinstance(node, ast.Name) and node.id not in local and node not in calls:
+                      raise _Refused("unsupported")
+              return fn
+
+
+          def _binary(op, left, right):
+              # Never perform sequence repetition or %-formatting on untrusted sizes.
+              if not isinstance(op, ast.Add) and (type(left) not in (int, float, bool)
+                                                  or type(right) not in (int, float, bool)):
+                  raise _Refused("unsupported")
+              return _bounded(_ARITHMETIC[type(op)](left, right), internal=True)
+
+
+          class _Interpreter:
+              """No dynamic Python calls, object traversal, loops, imports, or filesystem access."""
+
+              def __init__(self, fn, values):
+                  names = [arg.arg for arg in fn.args.posonlyargs + fn.args.args]
+                  defaults = fn.args.defaults
+                  missing = len(names) - len(values)
+                  if not 0 <= missing <= len(defaults):
+                      raise _Refused("arguments")
+                  self.env = dict(zip(names, values + [v.value for v in defaults[len(defaults) - missing:]]))
+                  self.steps = 512
+
+              def expr(self, node):
+                  self.steps -= 1
+                  if self.steps < 0:
+                      raise _Refused("limit")
+                  return _bounded(self._value(node), internal=True)
+
+              def _value(self, node):
+                  read = self.expr
+                  if isinstance(node, ast.Constant):
+                      return node.value
+                  if isinstance(node, ast.Name):
+                      if node.id not in self.env:
+                          raise _Refused("unbound_name")
+                      return self.env[node.id]
+                  if isinstance(node, ast.Dict):
+                      return {read(k): read(v) for k, v in zip(node.keys, node.values)}
+                  if isinstance(node, (ast.List, ast.Tuple)):
+                      values = [read(v) for v in node.elts]
+                      return tuple(values) if isinstance(node, ast.Tuple) else values
+                  if isinstance(node, ast.Subscript):
+                      return read(node.value)[read(node.slice)]
+                  if isinstance(node, ast.IfExp):
+                      return read(node.body if read(node.test) else node.orelse)
+                  if isinstance(node, ast.UnaryOp):
+                      return {ast.Not: operator.not_, ast.USub: operator.neg, ast.UAdd: operator.pos}[type(node.op)](
+                          read(node.operand))
+                  if isinstance(node, ast.BinOp):
+                      return _binary(node.op, read(node.left), read(node.right))
+                  if isinstance(node, ast.BoolOp):
+                      for value in node.values:
+                          result = read(value)
+                          if bool(result) == isinstance(node.op, ast.Or):
+                              break
+                      return result
+                  if isinstance(node, ast.Compare):
+                      left = read(node.left)
+                      for op, item in zip(node.ops, node.comparators):
+                          right = read(item)
+                          if not _COMPARE[type(op)](left, right):
+                              return False
+                          left = right
+                      return True
+                  if isinstance(node, ast.Call):
+                      if isinstance(node.func, ast.Name):
+                          args = [read(arg) for arg in node.args]
+                          if (node.func.id == "round" and len(args) == 2 and type(args[1]) is int
+                                  and abs(args[1]) > 128):
+                              raise _Refused("limit")
+                          return _BUILTINS[node.func.id](*args)
+                      return _METHODS[node.func.attr](read(node.func.value), *(read(arg) for arg in node.args))
+                  raise _Refused("unsupported")
+
+              def block(self, statements):
+                  for node in statements:
+                      if isinstance(node, ast.Return):
+                          return True, self.expr(node.value) if node.value is not None else None
+                      if isinstance(node, ast.If):
+                          returned, value = self.block(node.body if self.expr(node.test) else node.orelse)
+                          if returned:
+                              return True, value
+                      elif isinstance(node, ast.Assign):
+                          self.env[node.targets[0].id] = self.expr(node.value)
+                      elif isinstance(node, ast.AugAssign):
+                          self.env[node.target.id] = _binary(node.op, self.expr(node.target), self.expr(node.value))
+                      elif not isinstance(node, ast.Pass):
+                          raise _Refused("unsupported")
+                  return False, None
+
+
+          def _mock(fn, args):
+              try:
+                  _, value = _Interpreter(fn, args).block(fn.body)
+                  return {"ok": True, "value": json.loads(json.dumps(value, allow_nan=False))}
+              except _Refused as error:
+                  return {"ok": False, "error": str(error)}
+              except (ArithmeticError, LookupError, TypeError, ValueError, RecursionError) as error:
+                  return {"ok": False, "error": _ERRORS.get(type(error).__name__, "limit")}
+
+
+          # Trusted wrapper. Only validated definitions with fixed names are inserted.
+          import base64
+          from hashlib import sha256
+          import http.client
+          import os
+          from urllib.parse import quote
+
+          def get(path, missing=False):
+              conn=http.client.HTTPSConnection("api.github.com",timeout=12)
+              try:
+                  conn.request("GET", "/repos/"+repo+"/"+path, headers={
+                      "Authorization":"Bearer "+os.environ["TOKEN"],"User-Agent":"Afterthought-Behavior",
+                      "Accept":"application/vnd.github+json"})
+                  res=conn.getresponse()
+                  if missing and res.status==404:
+                      return None
+                  if res.status!=200:
+                      raise ValueError("GitHub could not supply the requested revision.")
+                  data=res.read(2500001)
+                  if len(data)>2500000:
+                      raise ValueError("GitHub result too large.")
+                  return json.loads(data)
+              finally:
+                  conn.close()
+
+          cache={}
+          def read(path,ref):
+              if (ref,path) in cache:
+                  return cache[ref,path]
+              d=get("contents/"+quote(path,safe="/")+"?ref="+quote(ref,safe=""),True)
+              if d is None:
+                  result=None
+              else:
+                  if d.get("path")!=path or d.get("type")!="file" or d.get("encoding")!="base64" or d.get("submodule_git_url") or d["size"]>520000:
+                      raise ValueError("Expected a small text file.")
+                  data=base64.b64decode("".join(d["content"].split()),validate=True)
+                  if len(data)!=d["size"]:
+                      raise ValueError("Incomplete revision.")
+                  result=data.decode().replace("\r\n","\n").replace("\r","\n")
+              cache[ref,path]=result
+              return result
+
+          def digest(r,before):
+              info=dict(decision=r["intent"],function=r["function"],original=before)
+              return sha256(json.dumps(info,ensure_ascii=False).encode()).hexdigest()
+
+          def measure(r,base,head):
+              key=r["id"]
+              if not re.fullmatch("[A-Z][A-Z0-9]{0,15}-[a-zA-Z0-9]{1,40}",key):
+                  raise ValueError("Invalid decision identifier.")
+              path=r.get("path","")
+              if not path or not r.get("function"):
+                  return "semantic",0,0
+              if not re.fullmatch(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.py",path):
+                  return "semantic",0,0
+              old,new=read(path,base),read(path,head)
+              if old==new and old is not None and base!=head:
+                  return "unchanged",0,0
+              probes=r.get("probes") or {}
+              if not probes or not old or probes.get("source_digest")!=digest(r,old):
+                  return "semantic",0,0
+              cases=probes.get("cases",[])
+              if not 1<=len(cases)<=32 or not new:
+                  return "inconclusive",0,0
+              a,b=(_prepare(text,r["function"]) for text in (old,new))
+              failed=unknown=0
+              stable=lambda value:json.dumps(value,allow_nan=False,sort_keys=True)
+              for case in cases:
+                  args=case["args"]
+                  if type(args)!=list or len(args)>12:
+                      raise ValueError
+                  left,right=(_mock(tree,_bounded(args)) for tree in (a,b))
+                  if not left.get("ok") or not right.get("ok") or stable(left["value"])!=stable(case["expected"]):
+                      unknown+=1
+                  elif stable(right["value"])!=stable(left["value"]):
+                      failed+=1
+              return "regression" if failed else "inconclusive" if unknown else "passed",len(cases),failed
+
+          def assess(number,base,head,branch=""):
+              if not all(re.fullmatch("[a-f0-9]{40}",s) for s in (base,head)):
+                  raise ValueError("Missing revision.")
+              register=json.loads(read(".afterthought/intents.json",base) or '{"intents":[]}')
+              team=json.loads(read(".afterthought/shared.json","afterthought/memory") or '{"intents":[]}')
+              records=register["intents"]+[r for r in team["intents"]
+                  if r.get("authority") in ("merged","agent") and (not number or
+                      (r.get("pr_number")!=number and (not branch or r.get("branch")!=branch)))]
+              if len(records)>500:
+                  raise ValueError("Too many active decisions.")
+              lines.extend(["",("### PR #"+str(number) if number else "### Installation check")+" · "+head[:10],""])
+              measured=deferred=bad=0
+              for r in records:
+                  try:
+                      status,count,failed=measure(r,base,head)
+                  except (ValueError,TypeError,KeyError,AttributeError,_Refused,RecursionError):
+                      status,count,failed="inconclusive",0,0
+                  if status=="unchanged":
+                      continue
+                  if status=="semantic":
+                      deferred+=1
+                      continue
+                  measured+=count
+                  key=r.get("id","")
+                  if not re.fullmatch("[A-Za-z0-9-]{1,60}",key):
+                      key="Invalid decision"
+                  lines.append(f"- {key} · {status} · {failed} differences across {count} cases")
+                  bad+=status in ("regression","inconclusive")
+              lines.extend(["", f"{measured} cases executed. {deferred} decisions need the connected language reviewer."])
+              if not measured:
+                  lines.append("No applicable saved cases. See the separate Afterthought · Intent check for the language review.")
+              return bad
+
+          def main():
+              global repo,lines
+              repo=os.environ["GITHUB_REPOSITORY"]
+              event=os.environ["GITHUB_EVENT_NAME"]
+              if not re.fullmatch("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+",repo) or event not in ("push","workflow_dispatch","pull_request"):
+                  raise ValueError
+              with open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8") as stream:
+                  payload=json.load(stream)
+              if payload["repository"]["full_name"].casefold()!=repo.casefold():
+                  raise ValueError
+              lines=["## Afterthought behavior"]
+              if event=="pull_request":
+                  pr=payload["pull_request"]
+                  if any(pr[side]["repo"]["full_name"].casefold()!=repo.casefold() for side in ("base","head")):
+                      raise ValueError("Only same-repository changes can be verified.")
+                  blocked=assess(int(payload["number"]),pr["base"]["sha"],pr["head"]["sha"],pr["head"]["ref"])
+              else:
+                  sha=os.environ["GITHUB_SHA"]
+                  blocked=assess(None,sha,sha)
+                  # Audit existing PRs during installation. These are independent of the installation result.
+                  branch=os.environ["GITHUB_REF_NAME"]
+                  for pr in get("pulls?state=open&per_page=20&base="+quote(branch,safe="")):
+                      if (pr["head"].get("repo") or {}).get("full_name")==repo and pr["base"]["ref"]==branch:
+                          assess(int(pr["number"]),sha,pr["head"]["sha"],pr["head"]["ref"])
+              report="\n".join(lines)
+              print(report)
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as out:
+                  print(report,file=out)
+              return int(bool(blocked))
+
+          if __name__=="__main__":
+              raise SystemExit(main())
