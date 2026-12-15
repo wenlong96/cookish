@@ -27,7 +27,8 @@ export function BuyPage() {
   const [view, setView] = useState<View>("list");
   const [adjusting, setAdjusting] = useState(false);
 
-  const failure = session.error ?? (isAllStocked(adjust.error) ? null : adjust.error);
+  const adjustmentStocked = isAllStocked(adjust.error);
+  const failure = session.error ?? (adjustmentStocked ? null : adjust.error);
   const noPurchases = basket === null || basket?.items.length === 0;
   const ticked = basket ? basket.items.filter((item) => inCart.includes(item.id)).length : 0;
 
@@ -57,14 +58,23 @@ export function BuyPage() {
           {failure.message}
         </p>
       )}
-      {noPurchases && (
-        <>
+      {(noPurchases || adjustmentStocked) && (
+        <div className="flex flex-col gap-[12px] rounded-lg border border-border bg-surface p-[16px]">
+          <div role="status">
+            <p className="text-[15px] font-bold">
+              {noPurchases ? "Nothing to buy right now" : "Nothing to buy for this adjustment"}
+            </p>
+            <p className="text-[14px] text-ink-muted">
+              Your kitchen already has everything you need.
+              {!noPurchases && " Your previous shopping list is still shown below."}
+            </p>
+          </div>
           <Button className="w-full" onClick={() => navigate("/cook")}>
             See what to cook
           </Button>
-          {basket && <Meals basket={basket} />}
-        </>
+        </div>
       )}
+      {noPurchases && basket && <Meals basket={basket} />}
 
       {basket && !noPurchases && (
         <>

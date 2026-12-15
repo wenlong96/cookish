@@ -65,7 +65,7 @@ it.each([
   { path: "/buy", refresh: false },
   { path: "/buy", refresh: true },
   { path: "/buy/confirm", refresh: true },
-])("offers Cook without a stock explanation at $path (refresh: $refresh)", async ({ path, refresh }) => {
+])("explains why nothing is needed and offers Cook at $path (refresh: $refresh)", async ({ path, refresh }) => {
   const client = new QueryClient();
   if (refresh) {
     client.setQueryData(BASKET_KEY, basket());
@@ -76,7 +76,8 @@ it.each([
 
   const cook = await screen.findByRole("button", { name: "See what to cook" });
   expect(post).toHaveBeenCalledTimes(1);
-  expect(screen.queryAllByText(/nothing to buy|your kitchen already has/i)).toHaveLength(0);
+  expect(screen.getByText("Nothing to buy right now")).toBeInTheDocument();
+  expect(screen.getByText(/your kitchen already has/i)).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
   fireEvent.click(cook);
@@ -89,7 +90,10 @@ it("returns to Buy without showing an empty checkout for a recipe with no purcha
   renderBuy(client, "/buy/confirm");
 
   expect(await screen.findByRole("button", { name: "See what to cook" })).toBeInTheDocument();
-  expect(screen.queryByText(/add 0 items|nothing to buy|your kitchen already has/i)).not.toBeInTheDocument();
+  expect(screen.getByText("Nothing to buy right now")).toBeInTheDocument();
+  expect(screen.getByText(/your kitchen already has/i)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByText(/add 0 items/i)).not.toBeInTheDocument();
 });
 
 it("keeps an empty recipe basket adjustable without showing zero counts or checkout", () => {
@@ -104,13 +108,16 @@ it("keeps an empty recipe basket adjustable without showing zero counts or check
 
   expect(screen.getByRole("button", { name: "See what to cook" })).toBeInTheDocument();
   expect(screen.getByText("Tomato salad")).toBeInTheDocument();
-  expect(screen.queryAllByText(/nothing to buy|your kitchen already has|0 items|0 of 0/i)).toHaveLength(0);
+  expect(screen.getByText("Nothing to buy right now")).toBeInTheDocument();
+  expect(screen.getByText(/your kitchen already has/i)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryAllByText(/0 items|0 of 0/i)).toHaveLength(0);
   expect(screen.queryByRole("button", { name: "I’m done shopping" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Adjust basket" }));
   expect(screen.getByRole("button", { name: "Update list" })).toBeInTheDocument();
 });
 
-it("keeps the current list without explaining an all-stocked adjustment", async () => {
+it("explains an all-stocked adjustment and offers Cook while keeping the current list", async () => {
   const client = new QueryClient();
   client.setQueryData(BASKET_KEY, basket());
   const { finish } = pendingAdjustment();
@@ -122,7 +129,10 @@ it("keeps the current list without explaining an all-stocked adjustment", async 
   await screen.findByRole("button", { name: "I’m done shopping" });
   expect(screen.getByRole("checkbox", { name: /tomato/ })).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(screen.queryAllByText(/nothing to buy|your kitchen already has/i)).toHaveLength(0);
+  expect(screen.getByText("Nothing to buy for this adjustment")).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent(/your kitchen already has.*previous shopping list/i);
+  fireEvent.click(screen.getByRole("button", { name: "See what to cook" }));
+  expect(screen.getByRole("heading", { name: "Cook" })).toBeInTheDocument();
 });
 
 it("still reports other NO_RESULT errors in Buy", async () => {
