@@ -1,15 +1,27 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { api, idempotencyKey, isNotFound, unwrap, type Schemas } from "./client";
+import { ApiError, api, idempotencyKey, isNotFound, unwrap, type Schemas } from "./client";
 import { BASKET_KEY, CART_KEY, CART_REVIEW_KEY, EMPTY_REVIEW, invalidateAfterStockChange, type CartReview } from "./stockCache";
 
 type Basket = Schemas["Basket"];
+
+export function isAllStocked(error: unknown) {
+  return error instanceof ApiError && error.code === "NO_RESULT" && error.details.all_stocked === true;
+}
 
 /** The current Shop session's basket. Starts on first visit, then stays in the cache. */
 export function useBasket() {
   return useQuery({
     queryKey: BASKET_KEY,
-    queryFn: async () => unwrap(await api.POST("/api/shop/sessions", { body: {} })),
+    queryFn: async () => {
+      try {
+        return unwrap(await api.POST("/api/shop/sessions", { body: {} }));
+      } catch (error) {
+        // Replace any cached list so neither Buy nor checkout can reuse it.
+        if (isAllStocked(error)) return null;
+        throw error;
+      }
+    },
     staleTime: Infinity,
     gcTime: Infinity,
     retry: false,
@@ -26,7 +38,7 @@ export function useAdjustBasket(sessionId: string | undefined) {
         );
       } catch (error) {
         // The session has expired: start a new one held to the same conditions.
-        const current = queryClient.getQueryData<Basket>(BASKET_KEY);
+        const current = queryClient.getQueryData<Basket | null>(BASKET_KEY);
         if (!isNotFound(error) || !current) throw error;
         const people = body.people ?? current.people;
         const addsMeal = body.tags?.includes("cover_more_meals") &&
@@ -47,7 +59,7 @@ export function useAdjustBasket(sessionId: string | undefined) {
       }
     },
     onSuccess: (basket) => {
-      const previous = queryClient.getQueryData<Basket>(BASKET_KEY);
+      const previous = queryClient.getQueryData<Basket | null>(BASKET_KEY);
       const cart = queryClient.getQueryData<string[]>(CART_KEY) ?? [];
       const review = queryClient.getQueryData<CartReview>(CART_REVIEW_KEY) ?? EMPTY_REVIEW;
       const selected = new Map(previous?.items.filter((item) => cart.includes(item.id)).map((item) => [item.ingredient_id, item]));

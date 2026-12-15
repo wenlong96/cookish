@@ -38,7 +38,7 @@ export function ConfirmPurchasePage() {
   const [packs, setPacks] = useState<Record<string, string>>({});
 
   if (done) return null;
-  if (!basket) return <Navigate to="/buy" replace />;
+  if (!basket?.items.length) return <Navigate to="/buy" replace />;
 
   const toggle = (id: string) =>
     setBought((current) => (current.includes(id) ? current.filter((x) => x !== id) : [...current, id]));
